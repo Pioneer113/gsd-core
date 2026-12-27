@@ -111,7 +111,7 @@
   "tests/policy-160-route0-resume.test.cjs": 3,
   "tests/portable-node-runner.install.test.cjs": 10,
   "tests/process-seam-spawn-metrics.test.cjs": 3,
-  "tests/process-seam.process.test.cjs": 20,
+  "tests/process-seam.process.test.cjs": 23,
   "tests/project-context-cli.test.cjs": 1,
   "tests/project-context.test.cjs": 1,
   "tests/prompt-injection-scan.security.test.cjs": 2,

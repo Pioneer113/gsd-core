@@ -110,6 +110,15 @@ const FIXTURE_SUICIDE = [
   'setTimeout(() => {}, 5000);',
 ].join('\n');
 
+// argv: [exitCode?] — handles SIGTERM by exiting with the given code, the
+// child the seam's bound kill actually reaches on its way out (#7772).
+// On win32 the kill signal never reaches a handler (libuv terminates the
+// process), so tests using this fixture skip there.
+const FIXTURE_SIGTERM_EXIT = [
+  "process.on('SIGTERM', () => process.exit(Number(process.argv[2] || '1')));",
+  'setTimeout(() => {}, 5000);',
+].join('\n');
+
 // argv: [exitCode?] — writes well past the 1MB default maxBuffer, then
 // attempts a clean exit with exitCode (which the overflow kill preempts).
 const FIXTURE_OVERFLOW = [
@@ -335,6 +344,75 @@ describe('process-seam', () => {
     assert.equal(result.outcome, OUTCOME.EXITED);
     assert.equal(result.timedOut, false);
     assert.equal(result.exitCode, 0);
+  });
+
+  test('toSeamResult classifies a non-zero status+ETIMEDOUT as TIMED_OUT (#7772)', () => {
+    // The other side of the raced case above: the bound fired (error.code
+    // === 'ETIMEDOUT') and the child then handled the kill signal and
+    // exited non-zero on its own, so the result carries status: 1. The
+    // child did not finish — it was stopped at the bound — so this is a
+    // timeout, and the retry/assertion paths must see it as one instead
+    // of a bare EXITED with exitCode 1.
+    const result = toSeamResult({
+      status: 1,
+      error: { code: 'ETIMEDOUT' },
+      signal: null,
+      stdout: '',
+      stderr: '',
+    });
+    assert.equal(result.outcome, OUTCOME.TIMED_OUT);
+    assert.equal(result.timedOut, true);
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.code, 'ETIMEDOUT');
+  });
+
+  test('toSeamResult classifies a non-zero status without ETIMEDOUT as EXITED', () => {
+    const result = toSeamResult({
+      status: 1,
+      signal: null,
+      stdout: '',
+      stderr: '',
+    });
+    assert.equal(result.outcome, OUTCOME.EXITED);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.exitCode, 1);
+  });
+
+  test('a child that handles the bound kill signal and exits non-zero is TIMED_OUT (#7772)', (t) => {
+    if (process.platform === 'win32') {
+      t.skip('signal semantics differ on win32 — see design doc row on Windows signals');
+      return;
+    }
+    const fixture = writeFixture(tmpDir, 'sigterm-exit.cjs', FIXTURE_SIGTERM_EXIT);
+    const result = runNode([fixture, '1'], { timeoutMs: SEAM_STARTUP_CLEARING_TIMEOUT_MS });
+    assert.equal(result.outcome, OUTCOME.TIMED_OUT, result.summary);
+    assert.equal(result.timedOut, true, result.summary);
+    assert.equal(result.exitCode, 1, result.summary);
+    assert.equal(result.code, 'ETIMEDOUT', result.summary);
+  });
+
+  test('on the hold path, a child that handles the kill signal and exits non-zero is TIMED_OUT (#7772)', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('signal semantics differ on win32 — see design doc row on Windows signals');
+      return;
+    }
+    const fixture = writeFixture(tmpDir, 'sigterm-exit.cjs', FIXTURE_SIGTERM_EXIT);
+    const result = await runNode([fixture, '1'], { holdStdin: true, timeoutMs: SEAM_STARTUP_CLEARING_TIMEOUT_MS });
+    assert.equal(result.outcome, OUTCOME.TIMED_OUT, result.summary);
+    assert.equal(result.timedOut, true, result.summary);
+    assert.equal(result.exitCode, 1, result.summary);
+  });
+
+  test('a child that handles the bound kill signal and exits zero on the hold path is EXITED (#7772, #3985)', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('signal semantics differ on win32 — see design doc row on Windows signals');
+      return;
+    }
+    const fixture = writeFixture(tmpDir, 'sigterm-exit.cjs', FIXTURE_SIGTERM_EXIT);
+    const result = await runNode([fixture, '0'], { holdStdin: true, timeoutMs: SEAM_STARTUP_CLEARING_TIMEOUT_MS });
+    assert.equal(result.outcome, OUTCOME.EXITED, result.summary);
+    assert.equal(result.timedOut, false, result.summary);
+    assert.equal(result.exitCode, 0, result.summary);
   });
 
   test('toSeamResult classifies a raced status+overflow code as BUFFER_OVERFLOW, not EXITED (#4696)', () => {

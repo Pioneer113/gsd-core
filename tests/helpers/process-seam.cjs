@@ -45,18 +45,19 @@
  *     case it exists to catch. KILLED is reported as its own outcome so the
  *     `runGsdTools` adapter can retry it exactly like TIMED_OUT.
  *   - `status !== null` with a populated `result.error` -> EXITED, evidence
- *     over classification, checked before any error-code branch below. At
- *     the exact timeout boundary, spawnSync can report `error.code ===
- *     'ETIMEDOUT'` (the timer fired) on a result that ALSO carries
- *     `status: 0` (the child finished on its own first) — verified
- *     empirically via `tests/process-seam.process.test.cjs`'s at-the-bound case.
- *     `status` is only ever populated by a real exit, so it outranks an
- *     attached error: a process that returned a real exit code did not time
- *     out in any sense the caller cares about, and reporting TIMED_OUT while
- *     passing that exit code through as `exitCode` would be an incoherent
- *     shape. This also means every branch below may assume `status ===
- *     null`, which is exactly the assumption the BUFFER_OVERFLOW vs
- *     TIMED_OUT ordering (next) already relies on.
+ *     over classification, checked after the buffer-overflow branch and
+ *     before the ETIMEDOUT branch below — with one exception (#7772):
+ *     `error.code === 'ETIMEDOUT'` with a NON-ZERO status is TIMED_OUT.
+ *     At the exact timeout boundary, spawnSync can report `ETIMEDOUT` on a
+ *     result that ALSO carries `status: 0` (the child finished on its own
+ *     first, #3985) — that race stays EXITED: for a clean finish, `status`
+ *     (only ever populated by a real exit) outranks the attached error,
+ *     and reporting TIMED_OUT with `exitCode: 0` would be an incoherent
+ *     shape. But a child that handled the bound's kill signal by exiting
+ *     non-zero (status: 1 with ETIMEDOUT) did not finish — it was stopped
+ *     at the bound — so TIMED_OUT outranks there, with the real exit code
+ *     preserved as `exitCode`. Every branch below the status check may
+ *     still assume `status === null`.
  *   - `result.error.code` is a buffer-overflow code (`ENOBUFS` on this
  *     runtime, or the `ERR_CHILD_PROCESS_STDIO_MAXBUFFER` code documented
  *     for the async exec()/execFile() family, accepted defensively in case
@@ -404,6 +405,14 @@ function toSeamResult(result, timing) {
     // about 1 in 900 spawns of a child writing maxBuffer + 1 bytes). Reading that as EXITED hands a
     // caller truncated output under a clean exit.
     outcome = OUTCOME.BUFFER_OVERFLOW;
+  } else if (errorCode === 'ETIMEDOUT' && status !== null && status !== 0) {
+    // #7772: the bound fired and the child handled the kill signal by
+    // exiting non-zero on its own, so the result carries the real exit
+    // together with ETIMEDOUT. Unlike the status: 0 race in the next
+    // branch, the child did not finish — it was stopped at the bound —
+    // so this is a timeout; the real exit code still passes through as
+    // `exitCode` below.
+    outcome = OUTCOME.TIMED_OUT;
   } else if (status !== null) {
     // Evidence over classification: `status` is only ever populated by a
     // real exit, so it outranks an attached `error` — see the header
@@ -519,8 +528,12 @@ function spawnAsync(command, args, options, recordArgs, mode) {
       if (error === null && overflowed) {
         // The shape spawnSync produces past maxBuffer, so toSeamResult classifies BUFFER_OVERFLOW.
         error = Object.assign(new Error(`${command} ENOBUFS`), { code: 'ENOBUFS' });
-      } else if (error === null && timedOut && code === null) {
+      } else if (error === null && timedOut && code !== 0) {
         // The shape spawnSync produces at its own bound, so toSeamResult classifies TIMED_OUT, not KILLED.
+        // `code` is null when the kill signal took the child, or the child's
+        // own non-zero exit after handling the signal (#7772); a clean exit
+        // (code 0) after the bound fired is the at-the-boundary race and
+        // stays EXITED in toSeamResult.
         error = Object.assign(new Error(`${command} ETIMEDOUT`), { code: 'ETIMEDOUT' });
       }
       const timing = {
